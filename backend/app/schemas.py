@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from pydantic import BaseModel, EmailStr, Field
 
 
@@ -64,3 +64,16 @@ class ImageEnrollResponse(BaseModel):
     person_id: int
     results: list[ImageEnrollResult]
     total_embeddings: int
+
+
+class AttendanceResponse(BaseModel):
+    id: int
+    person_id: int
+    person_name: str
+    employee_code: str
+    camera_id: int
+    camera_name: str
+    date: date
+    first_seen: datetime
+    last_seen: datetime
+    status: str

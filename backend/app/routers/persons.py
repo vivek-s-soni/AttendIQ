@@ -11,6 +11,7 @@ from app.config import get_settings
 from app.database import get_db
 from app.models import FaceEmbedding, Person, User
 from app.schemas import ImageEnrollResponse, ImageEnrollResult, PersonCreate, PersonResponse
+from app.services.camera_worker import camera_manager
 from app.services.face_engine import extract_single_face_embedding
 
 router = APIRouter(prefix="/persons", tags=["persons"])
@@ -90,6 +91,7 @@ def delete_person(
 
     db.delete(person)
     db.commit()
+    camera_manager.reload_user(current_user.id)
 
 
 @router.post("/{person_id}/images", response_model=ImageEnrollResponse)
@@ -151,6 +153,7 @@ async def upload_person_images(
         results.append(ImageEnrollResult(filename=filename, success=True, message="Face enrolled."))
 
     db.commit()
+    camera_manager.reload_user(current_user.id)
 
     total = db.query(FaceEmbedding).filter(FaceEmbedding.person_id == person.id).count()
     return ImageEnrollResponse(person_id=person.id, results=results, total_embeddings=total)
