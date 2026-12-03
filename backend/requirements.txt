@@ -11,3 +11,7 @@ bcrypt
 cryptography
 python-multipart
 python-dotenv
+opencv-python
+numpy
+onnxruntime
+insightface

@@ -39,3 +39,28 @@ class CameraResponse(BaseModel):
     masked_url: str
     is_active: bool
     created_at: datetime
+
+
+class PersonCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    employee_code: str = Field(..., min_length=1, max_length=64)
+
+
+class PersonResponse(BaseModel):
+    id: int
+    name: str
+    employee_code: str
+    embedding_count: int = 0
+    created_at: datetime
+
+
+class ImageEnrollResult(BaseModel):
+    filename: str
+    success: bool
+    message: str
+
+
+class ImageEnrollResponse(BaseModel):
+    person_id: int
+    results: list[ImageEnrollResult]
+    total_embeddings: int
