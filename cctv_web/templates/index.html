@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CCTV Live</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #181b24;
+      --surface-2: #222633;
+      --border: #2c3142;
+      --text: #eef1f7;
+      --muted: #9aa3b2;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Header */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.9rem 1.25rem;
+      background-color: var(--surface);
+      border-bottom: 1px solid var(--border);
+      gap: 1rem;
+    }
+
+    header h1 {
+      font-size: 1.2rem;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.3rem 0.75rem;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+
+    .status-badge.live {
+      color: var(--green);
+      background-color: var(--green-bg);
+      border-color: rgba(34, 197, 94, 0.3);
+    }
+
+    .status-badge.disconnected {
+      color: var(--red);
+      background-color: var(--red-bg);
+      border-color: rgba(239, 68, 68, 0.3);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background-color: currentColor;
+    }
+
+    /* Main responsive layout */
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 300px;
+      gap: 1rem;
+      padding: 1rem;
+      max-width: 1440px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    /* Video area */
+    .video-section {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+      min-width: 0;
+    }
+
+    .video-container {
+      position: relative;
+      background-color: #000;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      aspect-ratio: 16 / 9;
+      width: 100%;
+    }
+
+    .video-container:fullscreen {
+      border: none;
+      border-radius: 0;
+      aspect-ratio: auto;
+      width: 100vw;
+      height: 100vh;
+    }
+
+    #video-stream {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(15, 17, 23, 0.82);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 0.65rem;
+      color: var(--text);
+      font-size: 1rem;
+      font-weight: 500;
+    }
+
+    .overlay.hidden {
+      display: none;
+    }
+
+    .spinner {
+      width: 28px;
+      height: 28px;
+      border: 3px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .controls {
+      display: flex;
+      gap: 0.6rem;
+      flex-wrap: wrap;
+    }
+
+    button {
+      background-color: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.55rem 1rem;
+      font-size: 0.9rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    button:hover {
+      background-color: #2b3040;
+      border-color: #3d445b;
+    }
+
+    button.primary {
+      background-color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    button.primary:hover {
+      background-color: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    /* Side panel */
+    .side-panel {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+      height: fit-content;
+    }
+
+    .stat-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.65rem 0.8rem;
+      background-color: var(--surface-2);
+      border-radius: 8px;
+      font-size: 0.92rem;
+    }
+
+    .stat-label {
+      color: var(--muted);
+    }
+
+    .stat-value {
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .notice {
+      padding: 0.55rem 0.75rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      color: var(--amber);
+      background-color: var(--amber-bg);
+      border: 1px solid rgba(245, 158, 11, 0.3);
+    }
+
+    .notice.hidden {
+      display: none;
+    }
+
+    .panel-title {
+      font-size: 0.95rem;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 0.55rem;
+    }
+
+    .faces-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+
+    .face-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0.6rem 0.75rem;
+      background-color: var(--surface-2);
+      border-radius: 8px;
+      border-left: 3px solid var(--green);
+      font-size: 0.9rem;
+    }
+
+    .face-item.unknown {
+      border-left-color: var(--red);
+    }
+
+    .face-name {
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-right: 0.5rem;
+    }
+
+    .face-score {
+      color: var(--muted);
+      font-size: 0.85rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .empty-state {
+      color: var(--muted);
+      font-size: 0.88rem;
+      padding: 0.35rem 0;
+    }
+
+    /* Mobile / narrow screens */
+    @media (max-width: 860px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>CCTV Live</h1>
+    <div id="status-badge" class="status-badge disconnected">
+      <span class="status-dot"></span>
+      <span id="status-text">Disconnected</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="video-section">
+      <div id="video-container" class="video-container">
+        <img id="video-stream" src="/video_feed" alt="Live CCTV Stream" />
+        <div id="reconnect-overlay" class="overlay hidden">
+          <div class="spinner"></div>
+          <span>Reconnecting...</span>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button id="fullscreen-btn" type="button">Fullscreen</button>
+        <button id="snapshot-btn" class="primary" type="button">Snapshot</button>
+      </div>
+    </section>
+
+    <aside class="side-panel">
+      <div class="stat-row">
+        <span class="stat-label">Stream FPS</span>
+        <span id="fps-value" class="stat-value">0.0</span>
+      </div>
+
+      <div id="recognition-notice" class="notice hidden">
+        Recognition off
+      </div>
+
+      <div>
+        <div class="panel-title">Detected now</div>
+        <ul id="faces-list" class="faces-list">
+          <li class="empty-state">No faces detected</li>
+        </ul>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const videoImg = document.getElementById("video-stream");
+    const videoContainer = document.getElementById("video-container");
+    const reconnectOverlay = document.getElementById("reconnect-overlay");
+    const statusBadge = document.getElementById("status-badge");
+    const statusText = document.getElementById("status-text");
+    const fpsValue = document.getElementById("fps-value");
+    const recognitionNotice = document.getElementById("recognition-notice");
+    const facesList = document.getElementById("faces-list");
+    const fullscreenBtn = document.getElementById("fullscreen-btn");
+    const snapshotBtn = document.getElementById("snapshot-btn");
+
+    let reconnectTimer = null;
+    let wasConnected = null;
+
+    // Reload the MJPEG stream with a cache-busting query string
+    function reloadStream() {
+      videoImg.src = "/video_feed?t=" + Date.now();
+    }
+
+    // Show "Reconnecting..." overlay and retry every 3 seconds when image errors
+    videoImg.addEventListener("error", () => {
+      reconnectOverlay.classList.remove("hidden");
+      if (!reconnectTimer) {
+        reconnectTimer = setInterval(reloadStream, 3000);
+      }
+    });
+
+    // Hide overlay and stop retry timer once stream loads
+    videoImg.addEventListener("load", () => {
+      reconnectOverlay.classList.add("hidden");
+      if (reconnectTimer) {
+        clearInterval(reconnectTimer);
+        reconnectTimer = null;
+      }
+    });
+
+    // Poll /status every 2 seconds to update badge, FPS, recognition state, and faces
+    async function pollStatus() {
+      try {
+        const res = await fetch("/status", { cache: "no-store" });
+        if (!res.ok) throw new Error("Status request failed");
+        const data = await res.json();
+
+        if (data.connected) {
+          statusBadge.classList.remove("disconnected");
+          statusBadge.classList.add("live");
+          statusText.textContent = "Live";
+
+          if (wasConnected === false) {
+            reloadStream();
+          }
+        } else {
+          statusBadge.classList.remove("live");
+          statusBadge.classList.add("disconnected");
+          statusText.textContent = "Disconnected";
+        }
+        wasConnected = Boolean(data.connected);
+
+        fpsValue.textContent = Number(data.fps || 0).toFixed(1);
+
+        // Show or hide the "Recognition off" notice
+        if (data.recognition === false) {
+          recognitionNotice.classList.remove("hidden");
+        } else {
+          recognitionNotice.classList.add("hidden");
+        }
+
+        // Update "Detected now" list
+        const faces = Array.isArray(data.faces) ? data.faces : [];
+        facesList.innerHTML = "";
+
+        if (faces.length === 0) {
+          const empty = document.createElement("li");
+          empty.className = "empty-state";
+          empty.textContent = data.recognition === false ? "Recognition disabled" : "No faces detected";
+          facesList.appendChild(empty);
+        } else {
+          for (const face of faces) {
+            const li = document.createElement("li");
+            const isUnknown = face.name === "Unknown";
+            li.className = isUnknown ? "face-item unknown" : "face-item";
+
+            const nameSpan = document.createElement("span");
+            nameSpan.className = "face-name";
+            nameSpan.textContent = face.name;
+
+            const scoreSpan = document.createElement("span");
+            scoreSpan.className = "face-score";
+            scoreSpan.textContent = Number(face.score || 0).toFixed(2);
+
+            li.appendChild(nameSpan);
+            li.appendChild(scoreSpan);
+            facesList.appendChild(li);
+          }
+        }
+      } catch (err) {
+        statusBadge.classList.remove("live");
+        statusBadge.classList.add("disconnected");
+        statusText.textContent = "Disconnected";
+        wasConnected = false;
+      }
+    }
+
+    pollStatus();
+    setInterval(pollStatus, 2000);
+
+    // Fullscreen toggle
+    fullscreenBtn.addEventListener("click", async () => {
+      try {
+        if (!document.fullscreenElement) {
+          await videoContainer.requestFullscreen();
+        } else {
+          await document.exitFullscreen();
+        }
+      } catch (err) {
+        console.error("Fullscreen toggle failed:", err);
+      }
+    });
+
+    document.addEventListener("fullscreenchange", () => {
+      fullscreenBtn.textContent = document.fullscreenElement ? "Exit Fullscreen" : "Fullscreen";
+    });
+
+    // Snapshot: draw current video frame onto a canvas and download as PNG
+    snapshotBtn.addEventListener("click", () => {
+      if (!videoImg.naturalWidth || !videoImg.naturalHeight) {
+        return;
+      }
+
+      const canvas = document.createElement("canvas");
+      canvas.width = videoImg.naturalWidth;
+      canvas.height = videoImg.naturalHeight;
+
+      const ctx = canvas.getContext("2d");
+      ctx.drawImage(videoImg, 0, 0, canvas.width, canvas.height);
+
+      const link = document.createElement("a");
+      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+      link.download = `cctv-snapshot-${timestamp}.png`;
+      link.href = canvas.toDataURL("image/png");
+      link.click();
+    });
+  </script>
+</body>
+</html>
