@@ -2,7 +2,7 @@ import os
 
 # IMPORTANT: Set FFmpeg RTSP transport to TCP BEFORE importing cv2.
 # TCP prevents dropped UDP packets and gray smeared frames on CCTV streams.
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay"
 
 import logging
 import pickle
@@ -28,7 +28,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EMBEDDINGS_PATH = os.path.join(BASE_DIR, "embeddings.pkl")
 TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
 
-THRESHOLD = 0.40
+THRESHOLD = 0.30
 STREAM_FPS = 15
 JPEG_QUALITY = 80
 RECONNECT_DELAY_SECONDS = 2
@@ -143,7 +143,11 @@ def init_recognition() -> tuple[bool, object | None, dict[str, np.ndarray]]:
             return False, None, {}
 
         logger.info("Loading InsightFace (buffalo_l, CPUExecutionProvider)...")
-        model = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
+        model = FaceAnalysis(
+            name="buffalo_l",
+            providers=["CPUExecutionProvider"],
+            allowed_modules=["detection", "recognition"],
+        )
         model.prepare(ctx_id=-1, det_size=(640, 640))
         logger.info("Face recognition ready (%d people loaded).", len(db))
         return True, model, db
@@ -159,11 +163,14 @@ recognition_enabled, face_app, embeddings_db = init_recognition()
 # Shared State Between Background Threads and Flask Routes
 # ---------------------------------------------------------------------------
 state_lock = threading.Lock()
+jpeg_cond = threading.Condition(state_lock)
 new_frame_event = threading.Event()
 
 latest_raw_frame: np.ndarray | None = None
 raw_frame_seq = 0
+latest_detections: list[dict] = []
 latest_jpeg: bytes | None = None
+jpeg_seq = 0
 stream_connected = False
 current_fps = 0.0
 current_faces: list[dict] = []
@@ -253,12 +260,14 @@ def open_capture() -> cv2.VideoCapture:
 
 def capture_loop() -> None:
     """
-    Continuously read frames from the source and keep only the latest frame.
-    Loops video files at the end and auto-reconnects if a live stream drops.
+    Continuously read frames from the source, draw latest face boxes, and encode JPEGs
+    without blocking on face recognition inference.
     """
-    global latest_raw_frame, raw_frame_seq, latest_jpeg, stream_connected, current_fps, current_faces
+    global latest_raw_frame, raw_frame_seq, latest_detections, latest_jpeg, jpeg_seq
+    global stream_connected, current_fps, current_faces
 
     safe_label = mask_source(VIDEO_SOURCE)
+    encode_interval = 1.0 / STREAM_FPS
 
     while True:
         logger.info("Opening video source: %s", safe_label)
@@ -267,12 +276,14 @@ def capture_loop() -> None:
         if not cap.isOpened():
             logger.warning("Cannot open %s. Retrying in %ds...", safe_label, RECONNECT_DELAY_SECONDS)
             cap.release()
-            with state_lock:
+            with jpeg_cond:
                 stream_connected = False
                 current_fps = 0.0
                 current_faces = []
+                latest_detections = []
                 latest_raw_frame = None
                 latest_jpeg = None
+                jpeg_cond.notify_all()
             time.sleep(RECONNECT_DELAY_SECONDS)
             continue
 
@@ -285,6 +296,9 @@ def capture_loop() -> None:
             if not (1.0 <= file_fps <= 120.0):
                 file_fps = 25.0
             file_interval = 1.0 / file_fps
+
+        last_encode_time = 0.0
+        fps_timestamps: deque[float] = deque()
 
         try:
             while True:
@@ -300,12 +314,36 @@ def capture_loop() -> None:
                     logger.warning("Stream dropped (%s). Reconnecting in %ds...", safe_label, RECONNECT_DELAY_SECONDS)
                     break
 
+                raw_copy = frame.copy()
                 with state_lock:
-                    latest_raw_frame = frame
+                    latest_raw_frame = raw_copy
                     raw_frame_seq += 1
                     stream_connected = True
+                    detections = list(latest_detections) if recognition_enabled else []
 
                 new_frame_event.set()
+
+                now = time.monotonic()
+                if (now - last_encode_time) >= encode_interval:
+                    if detections:
+                        draw_detections(frame, detections)
+                    ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
+                    if ok:
+                        fps_timestamps.append(now)
+                        while fps_timestamps and (now - fps_timestamps[0]) > 2.0:
+                            fps_timestamps.popleft()
+                        if len(fps_timestamps) >= 2:
+                            span = fps_timestamps[-1] - fps_timestamps[0]
+                            fps_val = round((len(fps_timestamps) - 1) / span, 1) if span > 0 else 0.0
+                        else:
+                            fps_val = 0.0
+
+                        with jpeg_cond:
+                            latest_jpeg = buffer.tobytes()
+                            jpeg_seq += 1
+                            current_fps = fps_val
+                            jpeg_cond.notify_all()
+                        last_encode_time = now
 
                 if file_interval > 0:
                     elapsed = time.monotonic() - loop_start
@@ -316,87 +354,62 @@ def capture_loop() -> None:
             logger.exception("Error while reading video source (%s).", safe_label)
         finally:
             cap.release()
-            with state_lock:
+            with jpeg_cond:
                 stream_connected = False
                 current_fps = 0.0
                 current_faces = []
+                latest_detections = []
                 latest_raw_frame = None
                 latest_jpeg = None
+                jpeg_cond.notify_all()
 
         time.sleep(RECONNECT_DELAY_SECONDS)
 
 
 # ---------------------------------------------------------------------------
-# Background Thread 2: Face Recognition (Every 2nd Frame) + JPEG Encoding
+# Background Thread 2: Asynchronous Face Recognition on Latest Frame
 # ---------------------------------------------------------------------------
 def process_loop() -> None:
     """
-    Take the latest captured frame, run face recognition on every 2nd frame
-    (reusing previous results on in-between frames), draw boxes, and encode JPEG.
+    Run face recognition asynchronously on the latest captured frame so the
+    MJPEG stream stays smooth and low-latency.
     """
-    global latest_jpeg, current_fps, current_faces
+    global latest_detections, current_faces
 
     last_seq = 0
-    frame_counter = 0
-    last_detections: list[dict] = []
-    fps_timestamps: deque[float] = deque()
 
     while True:
         new_frame_event.wait(timeout=1.0)
         new_frame_event.clear()
 
+        if not recognition_enabled or face_app is None:
+            continue
+
         with state_lock:
-            if latest_raw_frame is None or raw_frame_seq == last_seq:
+            if latest_raw_frame is None or raw_frame_seq == last_seq or not stream_connected:
                 continue
-            frame = latest_raw_frame.copy()
+            frame = latest_raw_frame
             last_seq = raw_frame_seq
-            is_conn = stream_connected
 
-        if not is_conn:
-            continue
+        detected_faces = face_app.get(frame)
+        new_detections: list[dict] = []
+        for face in detected_faces:
+            if face.det_score < 0.6:
+                continue
+            else:
+                name, score, is_known = recognize_face(face)
+                bbox = [int(v) for v in face.bbox]
+                new_detections.append({
+                    "bbox": bbox, 
+                    "name": name,
+                    "score": round(score, 2),
+                    "is_known": is_known,
+                })
 
-        frame_counter += 1
-
-        if recognition_enabled and face_app is not None:
-            # Run recognition on every 2nd frame; reuse last_detections in between
-            if frame_counter % 2 == 1:
-                detected_faces = face_app.get(frame)
-                new_detections: list[dict] = []
-                for face in detected_faces:
-                    name, score, is_known = recognize_face(face)
-                    bbox = [int(v) for v in face.bbox]
-                    new_detections.append({
-                        "bbox": bbox,
-                        "name": name,
-                        "score": round(score, 2),
-                        "is_known": is_known,
-                    })
-                last_detections = new_detections
-
-            draw_detections(frame, last_detections)
-            faces_summary = [{"name": d["name"], "score": d["score"]} for d in last_detections]
-        else:
-            faces_summary = []
-
-        ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
-        if not ok:
-            continue
-
-        now = time.monotonic()
-        fps_timestamps.append(now)
-        while fps_timestamps and (now - fps_timestamps[0]) > 2.0:
-            fps_timestamps.popleft()
-
-        if len(fps_timestamps) >= 2:
-            span = fps_timestamps[-1] - fps_timestamps[0]
-            fps_val = round((len(fps_timestamps) - 1) / span, 1) if span > 0 else 0.0
-        else:
-            fps_val = 0.0
-
+        faces_summary = [{"name": d["name"], "score": d["score"]} for d in new_detections]
         with state_lock:
             if stream_connected:
-                latest_jpeg = buffer.tobytes()
-                current_fps = fps_val
+                latest_detections = new_detections
                 current_faces = faces_summary
 
 
@@ -413,28 +426,28 @@ def index():
 
 
 def generate_mjpeg():
-    """Stream the latest JPEG frame as multipart/x-mixed-replace at ~15 fps."""
-    frame_interval = 1.0 / STREAM_FPS
+    """Stream each newly encoded JPEG frame as multipart/x-mixed-replace."""
+    last_seq = 0
 
     while True:
-        loop_start = time.monotonic()
-
-        with state_lock:
-            jpg = latest_jpeg
+        with jpeg_cond:
+            if jpeg_seq == last_seq and stream_connected:
+                jpeg_cond.wait(timeout=1.0)
             is_conn = stream_connected
+            seq = jpeg_seq
+            jpg = latest_jpeg
 
         if not is_conn or jpg is None:
             break
+
+        if seq == last_seq:
+            continue
+        last_seq = seq
 
         yield (
             b"--frame\r\n"
             b"Content-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
         )
-
-        elapsed = time.monotonic() - loop_start
-        sleep_time = frame_interval - elapsed
-        if sleep_time > 0:
-            time.sleep(sleep_time)
 
 
 @app.route("/video_feed")

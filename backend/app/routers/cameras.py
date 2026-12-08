@@ -1,5 +1,3 @@
-import time
-
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fastapi.responses import StreamingResponse
 from jose import JWTError, jwt
@@ -162,15 +160,15 @@ def stream_camera(
         return Response("Camera stream is not running", status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
 
     def mjpeg_generator():
-        interval = 1.0 / 15.0
+        last_seq = 0
         while True:
             w = camera_manager.get_worker(cam.id)
             if w is None:
                 break
-            jpg = w.get_latest_jpeg()
-            if jpg is not None:
+            seq, jpg = w.wait_for_jpeg(last_seq, timeout=1.0)
+            if seq != last_seq and jpg is not None:
+                last_seq = seq
                 yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
-            time.sleep(interval)
 
     return StreamingResponse(
         mjpeg_generator(),

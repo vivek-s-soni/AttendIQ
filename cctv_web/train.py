@@ -26,7 +26,11 @@ def main() -> None:
         raise FileNotFoundError(f"Dataset folder not found: {DATASET_DIR}")
 
     print("Loading InsightFace (buffalo_l, CPUExecutionProvider)...")
-    face_app = FaceAnalysis(name="buffalo_l", providers=["CPUExecutionProvider"])
+    face_app = FaceAnalysis(
+        name="buffalo_l",
+        providers=["CPUExecutionProvider"],
+        allowed_modules=["detection", "recognition"],
+    )
     face_app.prepare(ctx_id=-1, det_size=(640, 640))
 
     embeddings: dict[str, list[np.ndarray]] = {}

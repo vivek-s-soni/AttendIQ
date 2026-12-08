@@ -1,6 +1,6 @@
 import os
 
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay"
 
 import logging
 import threading
@@ -18,6 +18,9 @@ from app.services.face_engine import get_face_app, match_embedding
 from app.services.ws_manager import ws_manager
 
 logger = logging.getLogger("attendiq.worker")
+
+MAX_DETECTION_WIDTH = 1280
+JPEG_ENCODE_INTERVAL = 1.0 / 20.0
 
 
 def _load_user_embeddings(user_id: int) -> list[tuple[int, str, np.ndarray]]:
@@ -42,7 +45,7 @@ def _load_user_embeddings(user_id: int) -> list[tuple[int, str, np.ndarray]]:
 
 
 class CameraWorker:
-    """Background worker for one camera: reads frames, recognizes faces, marks attendance."""
+    """Background worker for one camera: decouples RTSP capture/streaming from face recognition."""
 
     def __init__(self, camera_id: int, user_id: int, source: str) -> None:
         self.camera_id = camera_id
@@ -50,27 +53,47 @@ class CameraWorker:
         self.source = source.strip()
 
         self._stop_event = threading.Event()
+        self._raw_event = threading.Event()
         self._lock = threading.Lock()
+        self._jpeg_cond = threading.Condition(self._lock)
+
+        self._latest_raw_frame: np.ndarray | None = None
+        self._raw_seq = 0
+        self._latest_detections: list[dict] = []
         self._latest_jpeg: bytes | None = None
+        self._jpeg_seq = 0
         self._embeddings: list[tuple[int, str, np.ndarray]] = []
-        self._thread: threading.Thread | None = None
+        self._capture_thread: threading.Thread | None = None
+        self._recognition_thread: threading.Thread | None = None
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
+        if self._capture_thread and self._capture_thread.is_alive():
             return
         self.reload_embeddings()
         self._stop_event.clear()
-        self._thread = threading.Thread(
+        self._raw_event.clear()
+        self._capture_thread = threading.Thread(
             target=self._run,
             daemon=True,
-            name=f"camera-worker-{self.camera_id}",
+            name=f"camera-capture-{self.camera_id}",
         )
-        self._thread.start()
+        self._recognition_thread = threading.Thread(
+            target=self._recognition_loop,
+            daemon=True,
+            name=f"camera-recog-{self.camera_id}",
+        )
+        self._capture_thread.start()
+        self._recognition_thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+        self._raw_event.set()
+        with self._jpeg_cond:
+            self._jpeg_cond.notify_all()
+        if self._capture_thread and self._capture_thread.is_alive():
+            self._capture_thread.join(timeout=3.0)
+        if self._recognition_thread and self._recognition_thread.is_alive():
+            self._recognition_thread.join(timeout=3.0)
 
     def reload_embeddings(self) -> None:
         embs = _load_user_embeddings(self.user_id)
@@ -80,6 +103,13 @@ class CameraWorker:
     def get_latest_jpeg(self) -> bytes | None:
         with self._lock:
             return self._latest_jpeg
+
+    def wait_for_jpeg(self, last_seq: int, timeout: float = 1.0) -> tuple[int, bytes | None]:
+        """Block until a newer JPEG frame is encoded or timeout/stop occurs."""
+        with self._jpeg_cond:
+            if self._jpeg_seq == last_seq and not self._stop_event.is_set():
+                self._jpeg_cond.wait(timeout=timeout)
+            return self._jpeg_seq, self._latest_jpeg
 
     def _open_capture(self) -> tuple[cv2.VideoCapture, bool]:
         if self.source.isdigit():
@@ -95,12 +125,8 @@ class CameraWorker:
         return cap, is_file
 
     def _run(self) -> None:
-        settings = get_settings()
-        face_app = get_face_app()
+        """Continuously drain frames from capture and encode annotated JPEGs without blocking on ML."""
         backoff = 2.0
-        frame_idx = 0
-        last_detections: list[dict] = []
-        consecutive_hits: dict[int, int] = defaultdict(int)
 
         while not self._stop_event.is_set():
             cap, is_file = self._open_capture()
@@ -117,6 +143,7 @@ class CameraWorker:
                 fps = cap.get(cv2.CAP_PROP_FPS)
                 file_interval = 1.0 / (fps if 1.0 <= fps <= 120.0 else 25.0)
 
+            last_encode_time = 0.0
             try:
                 while not self._stop_event.is_set():
                     loop_start = time.monotonic()
@@ -130,69 +157,104 @@ class CameraWorker:
                         logger.warning("Camera %d stream dropped; reconnecting...", self.camera_id)
                         break
 
-                    frame_idx += 1
+                    # Share clean raw frame with recognition thread, then draw boxes on display copy
+                    raw_copy = frame.copy()
+                    with self._lock:
+                        self._latest_raw_frame = raw_copy
+                        self._raw_seq += 1
+                        detections = list(self._latest_detections)
+                    self._raw_event.set()
 
-                    # Process every 4th frame, downscaling wide frames for faster CPU detection
-                    if frame_idx % 4 == 0:
-                        h, w = frame.shape[:2]
-                        scale = 1.0
-                        det_frame = frame
-                        if w > 960:
-                            scale = 960.0 / w
-                            det_frame = cv2.resize(frame, (960, int(h * scale)))
-
-                        faces = face_app.get(det_frame)
-                        with self._lock:
-                            known = list(self._embeddings)
-
-                        new_detections: list[dict] = []
-                        seen_ids_this_frame: set[int] = set()
-
-                        for face in faces:
-                            emb = getattr(face, "normed_embedding", None)
-                            if emb is None:
-                                emb = face.embedding
-                            pid, name, score = match_embedding(
-                                emb, known, settings.face_similarity_threshold
-                            )
-                            x1, y1, x2, y2 = (face.bbox / scale).astype(int).tolist()
-                            new_detections.append({
-                                "bbox": [x1, y1, x2, y2],
-                                "person_id": pid,
-                                "name": name,
-                                "score": round(score, 2),
-                            })
-                            if pid is not None:
-                                seen_ids_this_frame.add(pid)
-                                consecutive_hits[pid] += 1
-                                # Debounce: require 2 consecutive processed-frame matches
-                                if consecutive_hits[pid] >= 2:
-                                    self._mark_attendance(pid, name)
-
-                        for pid in list(consecutive_hits.keys()):
-                            if pid not in seen_ids_this_frame:
-                                consecutive_hits[pid] = 0
-
-                        last_detections = new_detections
-
-                    self._draw_boxes(frame, last_detections)
-                    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                    if ok:
-                        with self._lock:
-                            self._latest_jpeg = buf.tobytes()
+                    now = time.monotonic()
+                    if (now - last_encode_time) >= JPEG_ENCODE_INTERVAL:
+                        self._draw_boxes(frame, detections)
+                        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                        if ok:
+                            with self._jpeg_cond:
+                                self._latest_jpeg = buf.tobytes()
+                                self._jpeg_seq += 1
+                                self._jpeg_cond.notify_all()
+                            last_encode_time = now
 
                     if file_interval > 0:
                         elapsed = time.monotonic() - loop_start
                         if elapsed < file_interval:
                             time.sleep(file_interval - elapsed)
             except Exception:
-                logger.exception("Error in camera %d worker", self.camera_id)
+                logger.exception("Error in camera %d capture worker", self.camera_id)
             finally:
                 cap.release()
+                with self._lock:
+                    self._latest_raw_frame = None
+                    self._latest_detections = []
 
             if not self._stop_event.is_set():
                 self._stop_event.wait(backoff)
                 backoff = min(backoff * 2, 15.0)
+
+    def _recognition_loop(self) -> None:
+        """Run face detection/recognition asynchronously on the latest captured frame."""
+        settings = get_settings()
+        face_app = get_face_app()
+        last_seq = 0
+        consecutive_hits: dict[int, int] = defaultdict(int)
+
+        while not self._stop_event.is_set():
+            self._raw_event.wait(timeout=0.5)
+            self._raw_event.clear()
+
+            if self._stop_event.is_set():
+                break
+
+            with self._lock:
+                if self._latest_raw_frame is None or self._raw_seq == last_seq:
+                    continue
+                frame = self._latest_raw_frame
+                last_seq = self._raw_seq
+                known = list(self._embeddings)
+
+            try:
+                h, w = frame.shape[:2]
+                scale = 1.0
+                det_frame = frame
+                if w > MAX_DETECTION_WIDTH:
+                    scale = MAX_DETECTION_WIDTH / w
+                    det_frame = cv2.resize(frame, (MAX_DETECTION_WIDTH, int(h * scale)))
+
+                faces = face_app.get(det_frame)
+
+                new_detections: list[dict] = []
+                seen_ids_this_frame: set[int] = set()
+
+                for face in faces:
+                    emb = getattr(face, "normed_embedding", None)
+                    if emb is None:
+                        emb = face.embedding
+                    pid, name, score = match_embedding(
+                        emb, known, settings.face_similarity_threshold
+                    )
+                    x1, y1, x2, y2 = (face.bbox / scale).astype(int).tolist()
+                    new_detections.append({
+                        "bbox": [x1, y1, x2, y2],
+                        "person_id": pid,
+                        "name": name,
+                        "score": round(score, 2),
+                    })
+                    if pid is not None:
+                        seen_ids_this_frame.add(pid)
+                        consecutive_hits[pid] += 1
+                        # Debounce: require 2 consecutive processed-frame matches
+                        if consecutive_hits[pid] >= 2:
+                            self._mark_attendance(pid, name)
+
+                for pid in list(consecutive_hits.keys()):
+                    if pid not in seen_ids_this_frame:
+                        consecutive_hits[pid] = 0
+
+                with self._lock:
+                    self._latest_detections = new_detections
+            except Exception:
+                logger.exception("Error in camera %d recognition loop", self.camera_id)
 
     def _mark_attendance(self, person_id: int, person_name: str) -> None:
         db = SessionLocal()
@@ -228,7 +290,7 @@ class CameraWorker:
                 label = f"{det['name']} ({det['score']:.2f})"
             else:
                 color = (0, 0, 220)
-                label = "Unknown"
+                label = f"Unknown ({det['score']:.2f})"
 
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             cv2.putText(
